@@ -1,0 +1,42 @@
+# Calibration from /home/zzy/EasyRender/src/EasyColor/config/r3lio.yaml
+cam_model:
+  cam_width: 750
+  cam_height: 750
+  scale: 1
+  cam_fx: 500.0
+  cam_fy: 500.0
+  cam_cx: 375.0
+  cam_cy: 375.0
+  cam_d0: 0.0
+  cam_d1: 0.0
+  cam_d2: 0.0
+  cam_d3: 0.0
+extrin_calib:
+  extrinsic_T:
+  - 0
+  - 0
+  - 0
+  extrinsic_R:
+  - 1
+  - 0
+  - 0
+  - 0
+  - 1
+  - 0
+  - 0
+  - 0
+  - 1
+  Rcl:
+  - -0.00297174
+  - 0.99999
+  - -0.00331239
+  - 0.00781543
+  - -0.00328908
+  - -0.999964
+  - -0.999965
+  - -0.00299752
+  - -0.00780558
+  Pcl:
+  - 0.0642425
+  - 0.281943
+  - 0.0424095

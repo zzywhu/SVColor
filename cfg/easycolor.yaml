@@ -1,0 +1,9 @@
+# Official SVRaster defaults with native EasyColor images and all views for training.
+data:
+  eval: false
+  res_downscale: 1.0
+  res_width: 0
+regularizer:
+  lambda_T_inside: 0.01
+# Other settings, including ss=1.5, 20k iterations and adaptive topology,
+# remain official defaults. Camera poses are fixed. LiDAR supplies scene bounds.

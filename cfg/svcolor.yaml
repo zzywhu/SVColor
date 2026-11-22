@@ -1,0 +1,25 @@
+# Supported SVColor profile. CLI options override these defaults.
+# Promoted shared-E/look-ahead RGB baseline: Campus_obj 20261121_212607.
+# 30k scales GeoSVR's native map schedule by 1.5.
+scene_steps: 30000
+color_layout: voxel
+camera_pixels: opencv
+# 'legacy' means native map topology/LR timing, with the explicit early BA below.
+# The experimental 'coupled' topology controller is not enabled.
+schedule: legacy
+lidar_weight: 0.002
+pose_start: 1000
+pose_every: 500
+pose_stop_margin: 3000
+pose_parameterization: extrinsic-body
+pose_update_policy: lookahead-rgb
+# Random candidates across the image, followed by baseline texture/depth checks.
+ba_sampling: baseline
+# Sparse SH pose factor only; does not control native map SH/color training.
+ba_sh_weight: 0.25
+sh_warmup: 0
+sh_ramp: 1000
+# null preserves GeoSVR's native 0.1 multiplier and scheduled decay.
+map_lr_decay: null
+heldout_rounds: 12
+checkpoint_every: 5000

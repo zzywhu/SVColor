@@ -1,0 +1,4 @@
+# The native worker uses the independent GeoSVR Conda environment.
+numpy
+Pillow
+PyYAML
