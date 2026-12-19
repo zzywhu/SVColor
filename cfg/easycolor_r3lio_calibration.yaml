@@ -1,4 +1,4 @@
-# Calibration from /home/zzy/EasyRender/src/EasyColor/config/r3lio.yaml
+# Calibration from EasyRender/src/EasyColor/config/r3lio.yaml
 cam_model:
   cam_width: 750
   cam_height: 750

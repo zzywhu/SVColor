@@ -33,10 +33,10 @@ def read_cloud(path):
         return np.memmap(path, mode="r", dtype=POINT, offset=f.tell())
 
 
-REPROJECTION_EXCLUSION_SECONDS = 2
-
-
 def read_image(meta, index):
+    if meta.get("image_domain") == "rectified_pinhole":
+        from src.dataloader.reader_easycolor import manifest_image
+        return manifest_image(meta,index)
     src = Path(meta["source"])
     image_path = Path(meta["frames"][index]["image"])
     rectified = src / "all_image_undist" / image_path.name
@@ -67,33 +67,37 @@ def project_source(xyz, pose, k, h, w):
     return pix, index[pix]
 
 
-def build_clouds(directory, meta, poses, train_ids, *, lidar_trajectories=None):
-    """Color the same body-frame scans using each method's LiDAR and camera poses."""
-    from contextlib import ExitStack
-
+def load_world_scans(meta, trajectory_paths, *, full_capture=False):
+    """Load the fixed, SOR-filtered map once; retain scan timestamps for legacy users."""
     src = Path(meta["source"])
     cameras = meta["frames"]
     ts = np.array([f["timestamp"] for f in cameras])
-    scans = timestamp_files(src / "all_pcd_body", {".pcd"})
-    k = np.array(meta["intrinsics"])
-    if np.any(meta["distortion"]):
-        raise ValueError("Expected rectified images and zero distortion")
-    w, h = meta["image_size"]
+    scans = timestamp_files(src / "all_pcd_body", {".pcd", ".ply", ".npy", ".npz"})
     times = np.array([t for t, _ in scans])
-    ids = np.flatnonzero((times >= ts[0] - 0.5) & (times <= ts[-1] + 0.5))
+    ids = (np.arange(len(scans)) if full_capture else
+           np.flatnonzero((times >= ts[0] - 0.5) & (times <= ts[-1] + 0.5)))
     if not len(ids):
         raise ValueError("No LiDAR scans overlap the camera sequence")
-    lidar_trajectories = lidar_trajectories or {}
-    trajectory_paths = {name: Path(lidar_trajectories.get(name, src / "lidar_poses.txt")) for name in poses}
     tolerance = meta.get("preparation", {}).get("tolerance", .15)
     transforms = {}
-    for path in dict.fromkeys(trajectory_paths.values()):
+    for path in dict.fromkeys(Path(p) for p in trajectory_paths):
         timestamps, body = read_trajectory(path)
         matched, _, _ = associate(times[ids], timestamps, tolerance)
         transforms[path] = body[matched]
 
     def world_scan(index):
-        b = read_xyz(scans[ids[index]][1])
+        path = scans[ids[index]][1]
+        b = read_xyz(path)
+        if not len(b) and path.suffix.lower() in {'.pcd','.ply'}:
+            # Open3D can return an empty array after transient drive read errors.
+            import time
+            for delay in (.25, 1., 3.):
+                time.sleep(delay)
+                b = read_xyz(path)
+                if len(b):
+                    break
+            if not len(b):
+                raise OSError(f'Empty or unreadable scan during coloring: {path}')
         # EasyColor DatasetIO applies per-scan statistical outlier removal.
         if len(b) >= 21:
             dist = cKDTree(b).query(b, k=21)[0][:, 1:].mean(1)
@@ -104,6 +108,18 @@ def build_clouds(directory, meta, poses, train_ids, *, lidar_trajectories=None):
     with ThreadPoolExecutor(max_workers=8) as pool:
         clouds = dict(zip(transforms, zip(*pool.map(world_scan, range(len(ids))))))
     print("geometry ready", len(ids), sum(map(len, next(iter(clouds.values())))), flush=True)
+    return times[ids],clouds
+
+
+def build_clouds(directory, meta, poses, train_ids, *, lidar_trajectories=None):
+    """Legacy EasyColor raw-point coloring; formal RGB-D evaluation uses depth maps."""
+    from contextlib import ExitStack
+    src=Path(meta['source']);cameras=meta['frames']
+    ts=np.asarray([f['timestamp'] for f in cameras]);k=np.asarray(meta['intrinsics'])
+    if np.any(meta['distortion']):raise ValueError('Expected rectified images and zero distortion')
+    w,h=meta['image_size'];lidar_trajectories=lidar_trajectories or {}
+    trajectory_paths={name:Path(lidar_trajectories.get(name,src/'lidar_poses.txt')) for name in poses}
+    times,clouds=load_world_scans(meta,trajectory_paths.values())
     counts = {name: 0 for name in poses}
     with ExitStack() as stack:
         files = {
@@ -113,7 +129,7 @@ def build_clouds(directory, meta, poses, train_ids, *, lidar_trajectories=None):
         for f in files.values():
             f.write(header(0))
         for i in train_ids:
-            selected = np.flatnonzero(abs(times[ids] - ts[i]) <= 0.5)
+            selected = np.flatnonzero(abs(times - ts[i]) <= 0.5)
             if not len(selected):
                 continue
             local = {path: np.concatenate([world[j] for j in selected]) for path, world in clouds.items()}
@@ -183,8 +199,9 @@ def masked_psnr(gt, pred, mask, n):
     return 10 * np.log10(255.0**2 / max(1.0e-8, sse / (3 * n)))
 
 
-class CloudRenderer:
-    def __init__(self, out, methods, w, h):
+class PointProjector:
+    """One packed depth/index buffer for source visibility and query rendering."""
+    def __init__(self, w, h):
         import shutil
         import subprocess
         import tempfile
@@ -217,24 +234,15 @@ class CloudRenderer:
         self.launch = self.lib.project_colored
         ptr, num = ctypes.c_void_p, ctypes.c_int
         self.launch.argtypes = [ptr, ptr, num, ptr, num, num, num, num, ptr, ptr]
-        self.clouds = {}
-        for name in methods:
-            cloud = read_cloud(out / f"{name}.pcd")
-            self.clouds[name] = (
-                torch.tensor(cloud["xyz"].copy(), device="cuda"),
-                torch.tensor(cloud["source"].copy(), device="cuda"),
-                cloud["rgb"].copy(),
-            )
         self.buffer = torch.empty((w * h,), dtype=torch.int64, device="cuda")
 
-    def render(self, name, matrix, first, last):
+    def project(self, xyz, matrix, sources=None, first=0, last=0):
         torch = self.torch
-        xyz, sources, colors = self.clouds[name]
         p = torch.tensor(matrix, device="cuda", dtype=torch.float64)
         self.buffer.fill_(-1)
         err = self.launch(
             xyz.data_ptr(),
-            sources.data_ptr(),
+            sources.data_ptr() if sources is not None else None,
             len(xyz),
             p.data_ptr(),
             self.w,
@@ -247,6 +255,25 @@ class CloudRenderer:
         if err:
             raise RuntimeError(f"Projection kernel error {err}")
         indices = self.buffer.to(torch.int32).cpu().numpy().view(np.uint32)
+        return indices
+
+
+class CloudRenderer(PointProjector):
+    def __init__(self, out, methods, w, h):
+        super().__init__(w, h)
+        torch = self.torch
+        self.clouds = {}
+        for name in methods:
+            cloud = read_cloud(out / f"{name}.pcd")
+            self.clouds[name] = (
+                torch.tensor(cloud["xyz"].copy(), device="cuda"),
+                torch.tensor(cloud["source"].copy(), device="cuda"),
+                cloud["rgb"].copy(),
+            )
+
+    def render(self, name, matrix, first, last):
+        xyz, sources, colors = self.clouds[name]
+        indices = self.project(xyz, matrix, sources, first, last)
         return densify(indices, colors, self.h, self.w)
 
 
@@ -286,16 +313,10 @@ def evaluate_pose_pair(directory, meta, initial, final, *, train_ids, test_ids):
             renderer = CloudRenderer(work, poses, w, h)
         for i in test_ids:
             gt = read_image(meta, i)
-            first = times.searchsorted(
-                times[i] - REPROJECTION_EXCLUSION_SECONDS, side="left"
-            )
-            last = times.searchsorted(
-                times[i] + REPROJECTION_EXCLUSION_SECONDS, side="right"
-            )
             camera = np.r_[initial[i, :3].ravel(), k[0, 0], k[1, 1], k[0, 2], k[1, 2]]
             views, masks = [], []
             for name in poses:
-                im, mask = renderer.render(name, camera, first, last)
+                im, mask = renderer.render(name, camera, int(i), int(i) + 1)
                 views.append(im)
                 masks.append(mask)
             mask = masks[0] & masks[1]
@@ -356,7 +377,7 @@ def evaluate_pose_pair(directory, meta, initial, final, *, train_ids, test_ids):
         evaluated_frame_indices=list(map(int, test_ids)),
         frames=len(rows),
         valid_frames=len(valid),
-        source_exclusion_seconds=REPROJECTION_EXCLUSION_SECONDS,
+        source_exclusion_seconds=0,
         minimum_common_pixels=101,
         preview_frames=sorted(selected),
         mean_common_coverage=float(np.mean([r["common_coverage"] for r in rows]))

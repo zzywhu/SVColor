@@ -60,9 +60,7 @@ struct RenderSettings {
     // Point cloud
     float pointSize = 2.0f;
     bool showPointCloud = true;
-    float pointCloudAlpha = 0.8f;
-    float pointCloudAlphaMiddle = 0.55f;
-    float pointCloudAlphaAfter = 0.8f;
+    float pointCloudAlpha = 0.1f;
     int pointCloudDownsample = 1;  // Show every N-th point (1 = no downsampling)
     PointCloudMode pointCloudMode = PointCloudMode::Crossfade;
     ColorMode colorMode = ColorMode::RGB;
@@ -72,6 +70,7 @@ struct RenderSettings {
     
     // Cameras
     float cameraSize = 0.3f;
+    float frustumLineWidth = 2.0f;
     bool showCamerasBefore = true;
     bool showCamerasMiddle = true;
     bool showCamerasAfter = true;
@@ -80,6 +79,7 @@ struct RenderSettings {
     
     // Trajectory
     bool showTrajectory = true;
+    int cameraStride = 5;
     float trajectoryWidth = 2.0f;
     
     // Grid
@@ -171,17 +171,20 @@ public:
     // Set statistics for display
     void setStats(double convergenceRatio, double meanErrorBefore, double meanErrorAfter);
 
+    // Application labels for the original three-stage controls.
+    void setStageLabels(const std::string& initial, const std::string& middle,
+                        const std::string& final);
+
     // Stage visibility controls (init / pnp / final).
     // Each stage switch controls both cloud and pose visibility together.
     void setStageVisibility(bool showInit, bool showPnp, bool showFinal);
 
-    // Point cloud appearance controls.
-    void setPointCloudAppearance(float pointSize, float alphaInit,
-                                 float alphaPnp, float alphaFinal);
-
     // Scene background color.
     void setBackgroundColor(float r, float g, float b, float a = 1.0f);
     
+    void setAnimationProgress(float progress);
+    void setFrustumLineWidth(float width) { settings_.frustumLineWidth = width; }
+
     // Main loop - blocks until window is closed
     void run();
     
@@ -193,6 +196,7 @@ public:
     void renderFrame();
     
 private:
+    std::string stageLabels_[3] = {"Init", "PnP", "Final"};
     // OpenGL initialization
     bool initOpenGL();
     void createShaders();
@@ -201,9 +205,11 @@ private:
     // Rendering
     void renderScene();
     void renderPointCloud();
-    void renderCameraFrustum(const CameraPose& pose, float r, float g, float b, float alpha);
+    void renderFrustum(const Eigen::Vector3d& center, const Eigen::Matrix3d& worldFromFrustum,
+                       float r, float g, float b, float alpha);
     void renderCameraFrustums(float t);
     void renderTrajectory(float t);
+    void renderSampledPoses(float t);
     void renderGrid();
     void renderAxes();
     void renderTracks(float t);
@@ -259,6 +265,8 @@ private:
     unsigned int morphVAO_ = 0, morphVBO_ = 0;
     
     // OpenGL objects
+    unsigned int stageCloudVAO_[3] = {0,0,0}, stageCloudVBO_[3] = {0,0,0};
+    const std::vector<float>* uploadedStageVertices_[3] = {nullptr,nullptr,nullptr};
     unsigned int pointCloudVAO_ = 0, pointCloudVBO_ = 0;
     unsigned int pointCloudAfterVAO_ = 0, pointCloudAfterVBO_ = 0;
     unsigned int lineVAO_ = 0, lineVBO_ = 0;
@@ -268,7 +276,7 @@ private:
     RenderSettings settings_;
     AnimationState animation_;
     OrbitCamera camera_;
-    Eigen::Vector4f backgroundColor_ = Eigen::Vector4f(0.05f, 0.05f, 0.08f, 1.0f);
+    Eigen::Vector4f backgroundColor_ = Eigen::Vector4f::Ones();
     
     // Statistics
     double convergenceRatio_ = 0.0;

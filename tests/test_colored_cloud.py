@@ -9,7 +9,7 @@ from src.dataloader.pose_inputs import split_frame_indices
 
 def test_color_sources_and_scored_views_follow_camera_split(tmp_path, monkeypatch):
     width = height = 12
-    frames = [{"timestamp": float(3 * i), "image": f"{i}.png"} for i in range(5)]
+    frames = [{"timestamp": float(i), "image": f"{i}.png"} for i in range(5)]
     meta = {
         "frames": frames,
         "image_size": [width, height],
@@ -65,6 +65,7 @@ def test_color_sources_and_scored_views_follow_camera_split(tmp_path, monkeypatc
         ("initial", 3, 3, 4),
         ("final", 3, 3, 4),
     ]
+    assert summary["source_exclusion_seconds"] == 0
     assert scored == test_ids.tolist()
     assert summary["evaluated_frame_indices"] == test_ids.tolist()
     assert summary["preview_frames"] == test_ids.tolist()

@@ -1,0 +1,76 @@
+{
+  "name": "camera_s1",
+  "camera_scale": 1.0,
+  "lidar_scale": 0.0,
+  "official_launcher": "run_svcolor.py",
+  "pose_scope": "all camera frames",
+  "heldout_scope": "point coloring only",
+  "initialization": "Fixed LiDAR poses, shared 10 cm and 1 degree mount error, per-frame exposure jitter up to 10 ms.",
+  "output_scope": "Full official SVBA outputs, including native density-guided coloring and reports",
+  "cases": [
+    {
+      "dataset": "EasyColor",
+      "sequence": "Campus2",
+      "label": "Campus",
+      "group": "Self-collected",
+      "capture": "EasyColor-Dataset/r3lio/Campus2",
+      "calibration": "cfg/easycolor_r3lio_calibration.yaml",
+      "expected_frames": 534
+    },
+    {
+      "dataset": "EasyColor",
+      "sequence": "Campus",
+      "label": "Parking lot",
+      "group": "Self-collected",
+      "capture": "EasyColor-Dataset/r3lio/Campus",
+      "calibration": "cfg/easycolor_r3lio_calibration.yaml",
+      "expected_frames": 345
+    },
+    {
+      "dataset": "EasyColor",
+      "sequence": "Campus_obj",
+      "label": "Sculpture",
+      "group": "Self-collected",
+      "capture": "EasyColor-Dataset/r3lio/Campus_obj",
+      "calibration": "cfg/easycolor_r3lio_calibration.yaml",
+      "expected_frames": 413
+    },
+    {
+      "dataset": "EasyColor",
+      "sequence": "WHUdoor",
+      "label": "Landmark",
+      "group": "Self-collected",
+      "capture": "EasyColor-Dataset/r3lio/WHUdoor",
+      "calibration": "cfg/easycolor_r3lio_calibration.yaml",
+      "expected_frames": 309
+    },
+    {
+      "dataset": "EasyColor",
+      "sequence": "Park",
+      "label": "Park",
+      "group": "Self-collected",
+      "capture": "EasyColor-Dataset/r3lio/Park",
+      "calibration": "cfg/easycolor_r3lio_calibration.yaml",
+      "expected_frames": 289
+    },
+    {
+      "dataset": "EasyColor",
+      "sequence": "Complex",
+      "exclude_images": ["1701068387.043034.png"],
+      "label": "Complex",
+      "group": "Self-collected",
+      "capture": "EasyColor-Dataset/r3lio/Complex",
+      "calibration": "cfg/easycolor_r3lio_calibration.yaml",
+      "expected_frames": 572
+    },
+    {
+      "dataset": "EasyColor",
+      "sequence": "Indoor",
+      "label": "Indoor",
+      "group": "Self-collected",
+      "capture": "EasyColor-Dataset/r3lio/Indoor",
+      "calibration": "cfg/easycolor_r3lio_calibration.yaml",
+      "expected_frames": 135
+    }
+  ]
+}

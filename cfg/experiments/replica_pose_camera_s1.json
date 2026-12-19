@@ -1,0 +1,79 @@
+{
+  "name": "replica_pose_camera_s1",
+  "camera_scale": 1,
+  "lidar_scale": 0,
+  "cases": [
+    {
+      "dataset": "Replica",
+      "sequence": "room0",
+      "label": "room0",
+      "group": "Replica",
+      "capture": "Replica/room0",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    },
+    {
+      "dataset": "Replica",
+      "sequence": "room1",
+      "label": "room1",
+      "group": "Replica",
+      "capture": "Replica/room1",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    },
+    {
+      "dataset": "Replica",
+      "sequence": "room2",
+      "label": "room2",
+      "group": "Replica",
+      "capture": "Replica/room2",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    },
+    {
+      "dataset": "Replica",
+      "sequence": "office0",
+      "label": "office0",
+      "group": "Replica",
+      "capture": "Replica/office0",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    },
+    {
+      "dataset": "Replica",
+      "sequence": "office1",
+      "label": "office1",
+      "group": "Replica",
+      "capture": "Replica/office1",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    },
+    {
+      "dataset": "Replica",
+      "sequence": "office2",
+      "label": "office2",
+      "group": "Replica",
+      "capture": "Replica/office2",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    },
+    {
+      "dataset": "Replica",
+      "sequence": "office3",
+      "label": "office3",
+      "group": "Replica",
+      "capture": "Replica/office3",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    },
+    {
+      "dataset": "Replica",
+      "sequence": "office4",
+      "label": "office4",
+      "group": "Replica",
+      "capture": "Replica/office4",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    }
+  ]
+}

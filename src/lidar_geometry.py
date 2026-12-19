@@ -12,6 +12,7 @@ from src.lidar_octree import compact_octree
 from src.lidar_pose_ba import normal_at
 from src.lidar_ray_loss import first_return_nll, segment_optical_depth, trilinear_weights
 from src.density_activation import exp_linear_11
+from src.lidar_echo_confidence import confidence_mean
 
 
 def scan_plane_labels(points, scan_ids):
@@ -20,9 +21,13 @@ def scan_plane_labels(points, scan_ids):
 
     normals = np.zeros_like(points)
     valid = np.zeros(len(points), bool)
-    for scan in np.unique(scan_ids):
-        ids = np.flatnonzero(scan_ids == scan)
-        if len(ids) < 50:
+    # The loader emits consecutive runs per scan. Group once even for unordered input.
+    order = None if np.all(scan_ids[:-1] <= scan_ids[1:]) else np.argsort(scan_ids, kind='stable')
+    grouped = scan_ids if order is None else scan_ids[order]
+    bounds = np.r_[0, np.flatnonzero(grouped[1:] != grouped[:-1]) + 1, len(grouped)]
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        ids = slice(start, end) if order is None else order[start:end]
+        if end - start < 50:
             continue
         cloud = points[ids]
         n, center, good = fit_planes(cKDTree(cloud), cloud, cloud, np.eye(3), np.zeros(3))
@@ -77,26 +82,12 @@ class EpochRaySampler:
         return torch.cat(pieces)
 
 
-class GeometryRayField:
-    """CUDA traversal with live, differentiable native SVRaster density integrals."""
-    def __init__(self, model, far=40., near=.02):
-        self.model = model
-        self.signature = model.signature
-        self.keys = model.vox_key.long()
-        self.minimum = model.vox_center.detach() - .5 * model.vox_size
-        self.size = model.vox_size.detach()
-        self.max_level = int(model.octlevel.max())
-        self.root_min = model.scene_min.cpu().numpy().astype(np.float64)
-        self.extent = model.scene_extent.item()
-        self.near, self.far = near, far
-        self.samples = model.n_samp_per_vox
-        self.sorted_paths, self.path_order = model.octpath.flatten().sort()
+class VoxelLeafIndex:
+    """Locate a point in the final sparse layout without materializing ray traversal data."""
 
-    @cached_property
-    def cuda_octree(self):
-        tree = compact_octree(self.model.octpath.cpu().numpy().flatten(),
-                              self.model.octlevel.cpu().numpy().flatten(), MAX_NUM_LEVELS)
-        return torch.from_numpy(tree).cuda(), torch.from_numpy(self.root_min).cuda()
+    def __init__(self, model):
+        self.model = model
+        self.sorted_paths, self.path_order = model.octpath.flatten().sort()
 
     @torch.no_grad()
     def lookup(self, points):
@@ -109,7 +100,28 @@ class GeometryRayField:
         end = self.sorted_paths[slot] + (1 << (3 * (MAX_NUM_LEVELS - self.model.octlevel[ids].flatten().long())))
         return torch.where((codes >= self.sorted_paths[slot]) & (codes < end), ids, -1)
 
-    def integrate(self, origin, direction, measured=None, band=None, *, surface=True):
+
+class GeometryRayField(VoxelLeafIndex):
+    """CUDA traversal with live, differentiable native SVRaster density integrals."""
+    def __init__(self, model, far=40., near=.02):
+        super().__init__(model)
+        self.signature = model.signature
+        self.keys = model.vox_key.long()
+        self.minimum = model.vox_center.detach() - .5 * model.vox_size
+        self.size = model.vox_size.detach()
+        self.max_level = int(model.octlevel.max())
+        self.root_min = model.scene_min.cpu().numpy().astype(np.float64)
+        self.extent = model.scene_extent.item()
+        self.near, self.far = near, far
+        self.samples = model.n_samp_per_vox
+
+    @cached_property
+    def cuda_octree(self):
+        tree = compact_octree(self.model.octpath.cpu().numpy().flatten(),
+                              self.model.octlevel.cpu().numpy().flatten(), MAX_NUM_LEVELS)
+        return torch.from_numpy(tree).cuda(), torch.from_numpy(self.root_min).cuda()
+
+    def integrate(self, origin, direction, measured=None, band=None, *, surface=True, distribution=False,diagnostics=False,empty_space=False,ray_gradients=False,density_tape=None):
         if self.signature != self.model.signature:
             raise RuntimeError('Rebuild the geometry field after subdivision')
         offsets, leaves, start, stop = trace_cuda(self, origin.double(), direction.double())
@@ -117,11 +129,29 @@ class GeometryRayField:
             offsets.diff(), output_size=len(leaves))
         leaves = leaves.long()
         if not len(leaves):
+            if empty_space and measured is not None and not surface:
+                # No leaf can attenuate the ray or support a finite return.
+                zeros = origin.new_zeros(len(origin))
+                package = dict(nll=first_return_nll(zeros, zeros), hit_supported=zeros.bool())
+                if diagnostics:
+                    package.update(free_optical_depth=zeros, hit_optical_depth=zeros)
+                return package
             raise ValueError('No LiDAR rays intersect the geometry field')
         start, stop = start.clamp_min(self.near), stop.clamp_min(self.near)
         minimum, size = self.minimum[leaves], self.size[leaves]
         o, d = origin[rows], direction[rows]
+        if ray_gradients:
+            # Traversal determines discrete leaf IDs. Inside that topology, the
+            # entry/exit distances move with the ray and must remain differentiable.
+            parallel = d.abs() < 1e-10
+            divisor = d.masked_fill(parallel, 1.)
+            a, b = (minimum-o)/divisor, (minimum+size-o)/divisor
+            start = torch.minimum(a,b).masked_fill(parallel,-torch.inf).amax(1).clamp_min(self.near)
+            stop = torch.maximum(a,b).masked_fill(parallel,torch.inf).amin(1).clamp_max(self.far)
         density = self.model._geo_grid_pts.flatten()[self.keys[leaves]]
+
+        if density_tape is not None:
+            density_tape.append((rows, leaves, density.requires_grad_()))
 
         def integrate_segment(a, b):
             length = (b - a).clamp_min(0)
@@ -141,6 +171,7 @@ class GeometryRayField:
             package.update(nll=first_return_nll(free_depth, hit_depth),
                            hit_supported=empty.index_add(0, rows,
                                (torch.minimum(stop, measured[rows] + half_band) - torch.maximum(start, split)).clamp_min(0)) > 1e-6)
+            if diagnostics:package.update(free_optical_depth=free_depth,hit_optical_depth=hit_depth)
         if not surface:
             return package
         fractions = (torch.arange(self.samples, device=o.device) + .5) / self.samples
@@ -168,21 +199,30 @@ class GeometryRayField:
                                      origin + depth[:, None] * direction)
         package.update(depth=depth, normal=normal, mass=mass, strength=strength,
                        intersected=offsets.diff() > 0)
+        if distribution:
+            package['distribution']=dict(weight=weight.flatten(),distance=t.flatten(),
+                interval=((stop-start)/self.samples).repeat_interleave(self.samples),
+                offsets=offsets*self.samples,rows=rows.repeat_interleave(self.samples))
         return package
 
 
-def geometry_loss(package, measured, normals, reliable, band, normal_weight):
+def geometry_loss(package, measured, normals, reliable, band, normal_weight,normal_confidence=None,ray_confidence=None):
     """First return, metric rendered range, and normal at the rendered surface."""
-    likelihood = (2 * torch.log1p(package['nll'] / 2)).mean()
+    likelihood = confidence_mean(2 * torch.log1p(package['nll'] / 2),ray_confidence)
     supported = (package['intersected'] & (package['mass'] > .5)).detach()
     zero = likelihood * 0
     scale = max(.03, band)
-    depth_loss = (F.smooth_l1_loss(package['depth'][supported] / scale, measured[supported] / scale)
-                  if supported.any() else zero)
+    if supported.any():
+        if ray_confidence is None:depth_loss=F.smooth_l1_loss(package['depth'][supported]/scale,measured[supported]/scale)
+        else:depth_loss=confidence_mean(F.smooth_l1_loss(package['depth'][supported]/scale,measured[supported]/scale,reduction='none'),ray_confidence[supported])
+    else:depth_loss=zero
     normal_supported = (supported & reliable & (package['strength'] > .05) &
                         ((package['depth'] - measured).abs() < max(.25, 2 * band))).detach()
-    normal_loss = ((1 - (package['normal'][normal_supported] * normals[normal_supported]).sum(1).abs().clamp_max(1)).mean()
-                   if normal_supported.any() else zero)
+    if normal_supported.any():
+        error=1-(package['normal'][normal_supported]*normals[normal_supported]).sum(1).abs().clamp_max(1)
+        if normal_confidence is not None:error=error*normal_confidence[normal_supported]
+        normal_loss=confidence_mean(error,ray_confidence[normal_supported] if ray_confidence is not None else None)
+    else:normal_loss=zero
     loss = likelihood + .1 * depth_loss + normal_weight * normal_loss
     return loss, dict(return_nll=float(likelihood.detach()), depth_loss=float(depth_loss.detach()),
                       normal_loss=float(normal_loss.detach()), normal_samples=int(normal_supported.sum()),

@@ -1,0 +1,22 @@
+# EasyColor config/kitti.yaml for its exported KITTI 07 capture.
+capture_family: kitti
+cam_model:
+  cam_width: 1226
+  cam_height: 370
+  scale: 1
+  cam_fx: 718.856
+  cam_fy: 718.856
+  cam_cx: 607.1928
+  cam_cy: 185.2157
+  cam_d0: 0
+  cam_d1: 0
+  cam_d2: 0
+  cam_d3: 0
+
+extrin_calib:
+  extrinsic_T: [0, 0, 0]
+  extrinsic_R: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+  Rcl: [-0.0018577,  -0.9999659,  -0.00803998,
+       -0.00648147,  0.00805186, -0.9999466,
+        0.9999773,  -0.00180553, -0.0064962,]
+  Pcl: [-0.00478403, 0.07337429, -0.33399681]

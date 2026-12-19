@@ -1,0 +1,42 @@
+{
+  "name": "teaser_camera_s10",
+  "camera_scale": 10.0,
+  "lidar_scale": 0.0,
+  "cases": [
+    {
+      "dataset": "EasyColor",
+      "sequence": "Campus",
+      "label": "Parking lot",
+      "group": "Self-collected",
+      "capture": "EasyColor-Dataset/r3lio/Campus",
+      "calibration": "cfg/easycolor_r3lio_calibration.yaml",
+      "expected_frames": 345
+    },
+    {
+      "dataset": "Replica",
+      "sequence": "room0",
+      "label": "Room0",
+      "capture": "Replica/room0",
+      "calibration": "Replica/cam_params.json",
+      "expected_frames": 200
+    },
+    {
+      "dataset": "fastlivo2",
+      "sequence": "Retail_Street",
+      "image_subdir": "all_image_sub5",
+      "label": "Retail Street",
+      "capture": "EasyColor-Dataset/fastlivo2/Retail_Street",
+      "calibration": "cfg/easycolor_livo2_1.yaml",
+      "expected_frames": 270
+    },
+    {
+      "dataset": "OxfordSpires",
+      "sequence": "2024-03-12-keble-college-02",
+      "label": "Oxford",
+      "capture": "OxfordSpires/2024-03-12-keble-college-02",
+      "calibration": "OxfordSpires/2024-03-12-keble-college-02/calibration.yaml",
+      "expected_frames": 269
+    }
+  ],
+  "initialization": "Fixed LiDAR poses, shared 1 m and 10 degree mount error, per-frame exposure jitter up to 100 ms."
+}

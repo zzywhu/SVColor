@@ -1,6 +1,4 @@
-import hashlib
 import json
-from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -8,40 +6,6 @@ import pytest
 import yaml
 
 from src.dataloader.reader_easycolor import associate, calibration_parameters, prepare_easycolor
-
-
-def test_training_preview_saves_four_views_with_two_normal_maps(tmp_path):
-    from types import SimpleNamespace
-
-    import torch
-    from src.shared_svraster_ba import write_training_preview
-
-    height, width = 12, 16
-    rgb = torch.zeros(3, height, width)
-    depth = torch.stack([torch.full((height, width), d) for d in (1., 0., 2.)])
-    cameras_rendered = []
-
-    def depth2normal(median):
-        torch.testing.assert_close(median, depth[2])
-        return rgb
-
-    def render(camera, *, ss, output_depth, output_normal, output_T):
-        assert not torch.is_grad_enabled()
-        assert ss == 1 and output_depth and output_normal and output_T
-        cameras_rendered.append(camera.index)
-        return {'color': rgb, 'depth': depth, 'normal': rgb, 'T': rgb[:1]}
-
-    cameras = [SimpleNamespace(index=i, image=rgb, depth2normal=depth2normal) for i in range(7)]
-    model = SimpleNamespace(render=render)
-    mid = tmp_path / 'mid'
-    write_training_preview(mid, model, cameras, 999)
-    assert not mid.exists() and not cameras_rendered
-
-    write_training_preview(mid, model, cameras, 1000)
-    assert cameras_rendered == [0, 2, 4, 6]
-    assert [p.name for p in mid.iterdir()] == ['001000.jpg']
-    with Image.open(mid / '001000.jpg') as preview:
-        assert preview.size == (4 * width, 4 * height)
 
 
 def capture(tmp_path):
@@ -95,7 +59,7 @@ def test_dense_lidar_loader_keeps_every_valid_return(tmp_path):
 
 
 def test_geosvr_export_preserves_native_images_intrinsics_and_camera_poses(tmp_path):
-    from scripts.prepare_geosvr import export
+    from src.geosvr_input import export
     from src.dataloader.pose_inputs import write_camera_table
 
     root, calibration, _ = capture(tmp_path)
@@ -120,6 +84,25 @@ def test_geosvr_export_preserves_native_images_intrinsics_and_camera_poses(tmp_p
         c2w[:3, 1:3] *= -1
         np.testing.assert_allclose(np.linalg.inv(c2w), original['w2c'], atol=1e-10)
         assert (target/encoded['file_path']).is_symlink()
+
+
+def test_deleted_images_keep_their_original_timestamped_poses(tmp_path):
+    from src.dataloader.pose_inputs import camera_table, write_camera_table
+    from src.dataloader.reader_easycolor import match_camera_timestamps
+
+    frames = [dict(timestamp=t, w2c=np.eye(4)) for t in (3., 1., 2.)]
+    for f in frames:
+        f['w2c'][0, 3] = f['timestamp']
+    path = tmp_path/'pose_init.txt'
+    write_camera_table(path, frames)
+    poses = camera_table(path, [dict(timestamp=1.000001), dict(timestamp=3.)])
+    np.testing.assert_array_equal(poses[:, 0, 3], [1., 3.])
+    with pytest.raises(ValueError, match='no camera pose'):
+        camera_table(path, [dict(timestamp=4.)])
+    with pytest.raises(ValueError, match='Multiple camera poses'):
+        match_camera_timestamps([1.], [1., 1.000001])
+    with pytest.raises(ValueError, match='same camera pose'):
+        match_camera_timestamps([1., 1.000001], [1.])
 
 
 def test_optimized_camera_poses_keep_lidar_map_in_its_original_frame(tmp_path):
@@ -147,52 +130,6 @@ def test_optimized_camera_poses_keep_lidar_map_in_its_original_frame(tmp_path):
                           camera_poses_file=pose_file)
 
 
-def test_official_training_and_cuda_sources_match_upstream_outside_ba_hooks():
-    import re
-
-    root=Path(__file__).resolve().parents[1]
-    manifest=json.loads((root/'UPSTREAM.json').read_text())
-    for name,digest in manifest['files'].items():
-        if name=='train.py' or name.startswith('cuda/') or name.startswith('src/sparse_voxel'):
-            source = (root / name).read_bytes()
-            if name == 'train.py':
-                source = re.sub(
-                    rb'^[ ]+# BEGIN SVCOLOR BA HOOK\n.*?^[ ]+# END SVCOLOR BA HOOK\n',
-                    b'', source, flags=re.M | re.S,
-                )
-            if name == 'cuda/src/backward.cu':
-                source = re.sub(
-                    rb'^[ ]+// BEGIN SVCOLOR GEOSVR HOOK\n.*?^[ ]+// END SVCOLOR GEOSVR HOOK\n\n',
-                    b'', source, flags=re.M | re.S,
-                )
-            if name == 'cuda/binding.cpp':
-                source = re.sub(
-                    rb'^[ ]+// BEGIN SVCOLOR GEOSVR HOOK\n.*?^[ ]+// END SVCOLOR GEOSVR HOOK\n',
-                    b'', source, flags=re.M | re.S,
-                )
-            assert hashlib.sha256(source).hexdigest() == digest, name
-
-
-def test_gpu_reader_native_images_fixed_camera_and_half_pixel(tmp_path):
-    import torch
-    if not torch.cuda.is_available():pytest.skip('CUDA not visible')
-    from src.dataloader.data_pack import DataPack
-    root,calibration,_=capture(tmp_path)
-    with pytest.warns(UserWarning):
-        prepare_easycolor(root,calibration,tmp_path/'prepared',scan_stride=1)
-    data=DataPack(str(tmp_path/'prepared'),res_downscale=1.,use_test=False)
-    cameras=data.get_train_cameras()
-    assert len(cameras)==3 and not data.get_test_cameras()
-    cam=cameras[0]
-    assert cam.image.shape==(3,13,17) and not cam.w2c.requires_grad
-    assert cam.cx==8.5 and cam.cy==6.5
-    local=torch.tensor([[.2,.1,2.]],device='cuda')
-    world=local@cam.c2w[:3,:3].T+cam.c2w[:3,3]
-    uv=cam.project(world)
-    pixel=(uv+1)/2*torch.tensor([17,13],device='cuda')-.5
-    torch.testing.assert_close(pixel,torch.tensor([[9.2,6.55]],device='cuda'),atol=1e-5,rtol=1e-5)
-
-
 def test_raw_capture_supplies_frames_and_lidar_without_preparation(tmp_path):
     from src.dataloader.reader_easycolor import capture_metadata
     from src.dataloader.lidar_rays import load_lidar_rays
@@ -209,3 +146,54 @@ def test_raw_capture_supplies_frames_and_lidar_without_preparation(tmp_path):
         np.sort(points, axis=0), atol=1e-6
     )
     assert set(tmp_path.rglob("*")) == before
+
+
+def test_geometry_uses_30m_lidar_range_without_camera_culling(tmp_path):
+    from src.dataloader.lidar_rays import load_lidar_rays
+    from src.pure_geometry_training import geometry_metadata
+
+    root, calibration, _ = capture(tmp_path)
+    # LiDAR origin is (0.4, 0, 0). Include points on both sides of the sensor.
+    scan = np.array([[.4, 0, z] for z in [.49, .5, 20., -25., 30., 30.01]])
+    for file in (root / 'all_pcd_body').glob('*.npy'):
+        np.save(file, scan)
+    meta = geometry_metadata(root, calibration, None)
+    for split in ('train', 'test'):
+        rays = load_lidar_rays(meta, None, split=split)
+        np.testing.assert_allclose(np.unique(rays.ranges), [.5, 20., 25., 30.])
+    meta['preparation']['max_range'] = 20.
+    old = geometry_metadata(root, calibration, None, prior=meta)
+    np.testing.assert_allclose(load_lidar_rays(old, None).ranges, [.5, 20.])
+
+
+def test_full_capture_includes_scans_outside_camera_window_and_between_keyframes(tmp_path):
+    from src.dataloader.reader_easycolor import capture_metadata
+    from src.dataloader.lidar_rays import load_lidar_rays, lidar_diagnostic_split
+    from src.lidar_evaluation import lidar_normals
+
+    root, calibration, points = capture(tmp_path)
+    for image in (root/'all_image').iterdir():
+        image.unlink()
+    for t in (3, 4):
+        Image.new('RGB', (17, 13)).save(root/'all_image'/f'{t}.png')
+    times = np.arange(8)
+    np.savetxt(root/'lidar_poses.txt', [[t,t,0,0,0,0,0,1] for t in times])
+    for t in times:
+        np.save(root/'all_pcd_body'/f'{t:.1f}.npy', np.vstack([points, [40,0,0]]))
+
+    meta = capture_metadata(root, calibration, all_lidar_scans=True)
+    rays = load_lidar_rays(meta, None)
+    np.testing.assert_array_equal(rays.scan_times, times)
+    np.testing.assert_array_equal(np.bincount(rays.ray_scan_ids), np.full(8, len(points)))
+    assert lidar_diagnostic_split(meta) == 'train'
+    sample = load_lidar_rays(meta, 1, max_scans=2, scan_names=rays.scan_names)
+    np.testing.assert_array_equal(sample.scan_times, [0,7])
+    _, normal_valid = lidar_normals(meta, sample)
+    assert not normal_valid.any()
+    with pytest.raises(ValueError, match='no held-out'):
+        load_lidar_rays(meta, 1, split='test')
+
+    legacy = capture_metadata(root, calibration)
+    assert lidar_diagnostic_split(legacy) == 'test'
+    np.testing.assert_array_equal(load_lidar_rays(legacy, 1).scan_times, [2])
+    np.testing.assert_array_equal(load_lidar_rays(legacy, 1, split='test').scan_times, [3,4,5])

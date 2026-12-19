@@ -1,0 +1,33 @@
+# Formal LiDAR-only geometry training. No learned checkpoint is required.
+profile: stable
+steps: 10000
+checkpoint_keep: 1
+initial_level: 8
+refine_steps: [2000, 4500]
+stabilize_at: 5000
+max_voxels: 3000000
+batch: 8192
+band_anneal_end: 2000
+support_mode: surface
+prune_every: 500
+fine_lr_scale: 0.25
+later_lr_scale: 0.5
+normal_source: scan-plane
+lidar_normal_weight: 3.0
+normal_weight: 0.01
+normal_reduction: valid
+surface_radius: 0.20
+surface_spacing: 0.04
+patch_position_weight: 0.2
+patch_normal_weight: 1.0
+surface_field_weight: 1.0
+surface_field_batch: 8192
+surface_field_radius: 0.06
+face_normal_weight: 0.05
+face_density_weight: 0.02
+face_mode: patch
+face_batch: 32768
+bind_hanging_nodes: true
+density_lr_final_scale: 0.1
+echo_confidence: false
+echo_prune: false

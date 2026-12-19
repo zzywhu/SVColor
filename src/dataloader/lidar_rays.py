@@ -21,8 +21,21 @@ class LidarRays:
     ray_scan_ids: np.ndarray | None = None
 
 
-def load_lidar_rays(metadata, rays_per_scan, *, split='train', max_scans=None, seed=0):
-    """Sample disjoint scan sets using the same split as the held-out depth evaluator.
+def lidar_origin_in_body(calibration):
+    """Position of the laser in the body frame of all_pcd_body."""
+    extrinsics = yaml.safe_load(Path(calibration).read_text())['extrin_calib']
+    origin = np.asarray(extrinsics.get('extrinsic_T', [0., 0., 0.]), dtype=float)
+    if origin.shape != (3,) or not np.isfinite(origin).all():
+        raise ValueError('Invalid LiDAR origin in body coordinates')
+    return origin
+
+
+def lidar_diagnostic_split(metadata):
+    return 'train' if metadata['preparation'].get('scan_scope') == 'full_capture' else 'test'
+
+
+def load_lidar_rays(metadata, rays_per_scan, *, split='train', max_scans=None, seed=0, scan_names=None, trajectory_override=None):
+    """Read training or held-out scans according to the recorded capture policy.
 
     The available EasyColor PCD export has one timestamp per scan. The points
     and the LiDAR origin therefore use the same scan-level body pose.
@@ -34,13 +47,22 @@ def load_lidar_rays(metadata, rays_per_scan, *, split='train', max_scans=None, s
     if preparation['map_file'] is not None:
         raise ValueError('Disjoint scan sets require a prepared capture with known scan stride')
     source = Path(metadata['source'])
-    frames = metadata['frames']
     scans = timestamp_files(source / 'all_pcd_body', {'.pcd', '.ply', '.npy', '.npz'})
-    scans = [(t, path) for t, path in scans if frames[0]['timestamp'] - 1 <= t <= frames[-1]['timestamp'] + 1]
     stride = preparation['scan_stride']
+    if preparation.get('scan_scope') == 'full_capture':
+        if stride != 1:
+            raise ValueError('Full-capture LiDAR training requires scan_stride=1')
+        if split == 'test':
+            raise ValueError('All LiDAR scans are training inputs; this capture has no held-out LiDAR scans')
+    else:
+        frames = metadata['frames']
+        scans = [(t, path) for t, path in scans if frames[0]['timestamp'] - 1 <= t <= frames[-1]['timestamp'] + 1]
     if 'scans_used' in metadata and len(scans[::stride]) != metadata['scans_used']:
         raise ValueError('Raw scan list differs from the prepared capture')
     scans = [(t, path) for i, (t, path) in enumerate(scans) if (i % stride == 0) == (split == 'train')]
+    if scan_names is not None:
+        allowed = set(scan_names)
+        scans = [(t, path) for t, path in scans if path.name in allowed]
     if max_scans is not None and len(scans) > max_scans:
         scans = [scans[i] for i in np.linspace(0, len(scans) - 1, max_scans, dtype=int)]
     if not scans:
@@ -51,12 +73,8 @@ def load_lidar_rays(metadata, rays_per_scan, *, split='train', max_scans=None, s
     for path, key in [(trajectory, 'trajectory_sha256'), (calibration, 'calibration_sha256')]:
         if hashlib.sha256(path.read_bytes()).hexdigest() != metadata[key]:
             raise ValueError(f'Inputs changed since data preparation: {path}')
-    extrinsics = yaml.safe_load(calibration.read_text())['extrin_calib']
-    # Scan XYZ is already in body coordinates. Only the sensor origin needs T_I_L.
-    origin_in_body = np.asarray(extrinsics.get('extrinsic_T', [0., 0., 0.]), dtype=float)
-    if origin_in_body.shape != (3,) or not np.isfinite(origin_in_body).all():
-        raise ValueError('Invalid LiDAR origin in body coordinates')
-    timestamps, trajectory_poses = read_trajectory(trajectory)
+    origin_in_body = lidar_origin_in_body(calibration)
+    timestamps, trajectory_poses = read_trajectory(trajectory_override or trajectory)
     pose_indices, time_error, _ = associate([t for t, _ in scans], timestamps, preparation['tolerance'])
 
     rng = np.random.default_rng(seed)
@@ -73,8 +91,8 @@ def load_lidar_rays(metadata, rays_per_scan, *, split='train', max_scans=None, s
         rotation, translation = trajectory_poses[i, :3, :3], trajectory_poses[i, :3, 3]
         origin = rotation @ origin_in_body + translation
         origins.append(np.broadcast_to(origin, (len(index), 3)))
-        directions.append((relative[index] / metric[index, None]) @ rotation.T)
-        ranges.append(metric[index])
+        directions.append(((relative[index] / metric[index, None]) @ rotation.T).astype(np.float32))
+        ranges.append(metric[index].astype(np.float32))
         ray_ids.append(np.full(len(index), len(scan_names), dtype=np.int32))
         scan_names.append(path.name)
         scan_times.append(timestamp)

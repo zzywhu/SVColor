@@ -3,7 +3,6 @@
 import torch
 
 from src.density_activation import exp_linear_11
-from svraster_cuda.meta import STEP_SZ_SCALE
 
 
 def trilinear_weights(xyz):
@@ -21,8 +20,9 @@ def segment_optical_depth(corner_density, entry, exit, length, samples=3):
     Length is the actual ray-segment length in metres. Midpoint sampling,
     corner order, density activation and distance scale match SVRaster.
     """
-    if samples not in (1, 2, 3):
-        raise ValueError('Use one, two, or three samples per voxel segment')
+    from svraster_cuda.meta import STEP_SZ_SCALE
+    if samples not in (1, 2, 3, 4):
+        raise ValueError('Use one to four samples per voxel segment')
     fractions = (torch.arange(samples, device=entry.device, dtype=entry.dtype) + 0.5) / samples
     xyz = entry[:, None, :] + fractions[None, :, None] * (exit - entry)[:, None, :]
     weight = trilinear_weights(xyz)

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <utility>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -268,6 +269,8 @@ void PoseVisualizer::shutdown() {
   if (!initialized_) return;
 
   // Cleanup OpenGL
+  glDeleteVertexArrays(3,stageCloudVAO_);
+  glDeleteBuffers(3,stageCloudVBO_);
   if (pointCloudVAO_) glDeleteVertexArrays(1, &pointCloudVAO_);
   if (pointCloudVBO_) glDeleteBuffers(1, &pointCloudVBO_);
   if (pointCloudAfterVAO_) glDeleteVertexArrays(1, &pointCloudAfterVAO_);
@@ -360,6 +363,9 @@ void PoseVisualizer::createBuffers() {
   glGenVertexArrays(1, &pointCloudAfterVAO_);
   glGenBuffers(1, &pointCloudAfterVBO_);
 
+  glGenVertexArrays(3,stageCloudVAO_);
+  glGenBuffers(3,stageCloudVBO_);
+
   // Morph animation VAO/VBO
   glGenVertexArrays(1, &morphVAO_);
   glGenBuffers(1, &morphVBO_);
@@ -377,6 +383,7 @@ void PoseVisualizer::setPointCloud(
 void PoseVisualizer::setPointCloud(
     pcl::PointCloud<pcl::PointXYZRGB>::Ptr cloudBefore,
     pcl::PointCloud<pcl::PointXYZRGB>::Ptr cloudAfter) {
+  std::fill(std::begin(uploadedStageVertices_),std::end(uploadedStageVertices_),nullptr);
   pointCloudVertices_.clear();
   pointCloudVerticesMiddle_.clear();
   pointCloudVerticesAfter_.clear();
@@ -520,6 +527,7 @@ void PoseVisualizer::setPointCloud(
     pcl::PointCloud<pcl::PointXYZRGB>::Ptr cloudBefore,
     pcl::PointCloud<pcl::PointXYZRGB>::Ptr cloudMiddle,
     pcl::PointCloud<pcl::PointXYZRGB>::Ptr cloudAfter) {
+  std::fill(std::begin(uploadedStageVertices_),std::end(uploadedStageVertices_),nullptr);
   pointCloudVertices_.clear();
   pointCloudVerticesMiddle_.clear();
   pointCloudVerticesAfter_.clear();
@@ -674,6 +682,14 @@ void PoseVisualizer::setStats(double convergenceRatio, double meanErrorBefore,
   meanErrorAfter_ = meanErrorAfter;
 }
 
+void PoseVisualizer::setStageLabels(const std::string& initial,
+                                    const std::string& middle,
+                                    const std::string& final) {
+  stageLabels_[0] = initial;
+  stageLabels_[1] = middle;
+  stageLabels_[2] = final;
+}
+
 void PoseVisualizer::setStageVisibility(bool showInit, bool showPnp,
                                         bool showFinal) {
   settings_.showPointCloudBefore = showInit;
@@ -682,14 +698,6 @@ void PoseVisualizer::setStageVisibility(bool showInit, bool showPnp,
   settings_.showCamerasMiddle = showPnp;
   settings_.showPointCloudAfter = showFinal;
   settings_.showCamerasAfter = showFinal;
-}
-
-void PoseVisualizer::setPointCloudAppearance(float pointSize, float alphaInit,
-                                             float alphaPnp, float alphaFinal) {
-  settings_.pointSize = std::max(1.0f, pointSize);
-  settings_.pointCloudAlpha = std::clamp(alphaInit, 0.01f, 1.0f);
-  settings_.pointCloudAlphaMiddle = std::clamp(alphaPnp, 0.01f, 1.0f);
-  settings_.pointCloudAlphaAfter = std::clamp(alphaFinal, 0.01f, 1.0f);
 }
 
 void PoseVisualizer::setBackgroundColor(float r, float g, float b, float a) {
@@ -771,7 +779,8 @@ void PoseVisualizer::run() {
   std::cout << "    - Scroll: zoom" << std::endl;
   std::cout << "  Keyboard shortcuts:" << std::endl;
   std::cout << "    - Space: play/pause animation" << std::endl;
-  std::cout << "    - 1/2/3/4: switch cloud (Before/After/Crossfade/Morph)"
+  std::cout << (numPointsMiddle_ > 0 ? "    - 1/2/3: initial / visual BA / field-guided color"
+                                     : "    - 1/2/3/4: switch cloud (Before/After/Crossfade/Morph)")
             << std::endl;
   std::cout << "    - C: toggle color mode (RGB/JET)" << std::endl;
   std::cout << "    - P: toggle point cloud" << std::endl;
@@ -793,6 +802,11 @@ void PoseVisualizer::run() {
     pollEvents();
     renderFrame();
   }
+}
+
+void PoseVisualizer::setAnimationProgress(float progress) {
+  animation_.playing=false;
+  animation_.progress=std::clamp(progress,0.0f,1.0f);
 }
 
 void PoseVisualizer::renderFrame() {
@@ -849,8 +863,12 @@ void PoseVisualizer::renderScene() {
   if (settings_.showGrid) renderGrid();
   if (settings_.showAxes) renderAxes();
   if (settings_.showPointCloud) renderPointCloud();
-  if (settings_.showTrajectory) renderTrajectory(animation_.progress);
-  renderCameraFrustums(animation_.progress);
+  float poseProgress = animation_.progress;
+  if (posesMiddle_.empty()) {
+    if (settings_.pointCloudMode == PointCloudMode::Before) poseProgress = 0.f;
+    if (settings_.pointCloudMode == PointCloudMode::After) poseProgress = 1.f;
+  }
+  renderSampledPoses(poseProgress);
   if (settings_.showTracks) renderTracks(animation_.progress);
 }
 
@@ -876,47 +894,63 @@ void PoseVisualizer::renderPointCloud() {
   // toggles and animation-driven alpha controls.
   const bool has_three_stage =
       (numPointsMiddle_ > 0 && !verticesMiddle->empty());
+  auto draw_cloud = [&](int stage, const std::vector<float>* vertices,
+                        size_t numPts, float alpha) {
+    if (!vertices || vertices->empty() || numPts == 0 || alpha <= 0.001f) return;
+    glUniform1f(glGetUniformLocation(shaderProgram_, "uAlpha"), alpha);
+    glBindVertexArray(stageCloudVAO_[stage]);
+    if (uploadedStageVertices_[stage] != vertices) {
+      glBindBuffer(GL_ARRAY_BUFFER,stageCloudVBO_[stage]);
+      glBufferData(GL_ARRAY_BUFFER,vertices->size()*sizeof(float),vertices->data(),GL_STATIC_DRAW);
+      glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,6*sizeof(float),(void*)0);
+      glEnableVertexAttribArray(0);
+      glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,6*sizeof(float),(void*)(3*sizeof(float)));
+      glEnableVertexAttribArray(1);
+      uploadedStageVertices_[stage]=vertices;
+    }
+    glDrawArrays(GL_POINTS,0,static_cast<GLsizei>(numPts));
+  };
   if (has_three_stage) {
     const StageBlend blend = computeStageBlend(animation_.progress);
     glDepthMask(GL_FALSE);
-    auto draw_cloud = [&](unsigned int vao, unsigned int vbo,
-                          const std::vector<float>* vertices, size_t numPts,
-                          float alpha) {
-      if (!vertices || vertices->empty() || numPts == 0 || alpha <= 0.001f) {
-        return;
-      }
-      glUniform1f(glGetUniformLocation(shaderProgram_, "uAlpha"), alpha);
-      glBindVertexArray(vao);
-      glBindBuffer(GL_ARRAY_BUFFER, vbo);
-      glBufferData(GL_ARRAY_BUFFER, vertices->size() * sizeof(float),
-                   vertices->data(), GL_DYNAMIC_DRAW);
-      glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float),
-                            (void*)0);
-      glEnableVertexAttribArray(0);
-      glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float),
-                            (void*)(3 * sizeof(float)));
-      glEnableVertexAttribArray(1);
-      glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(numPts));
-    };
 
     if (settings_.showPointCloudBefore) {
-      draw_cloud(pointCloudVAO_, pointCloudVBO_, verticesBefore, numPoints_,
+      draw_cloud(0, verticesBefore, numPoints_,
                  settings_.pointCloudAlpha * blend.stage_alpha[0]);
     }
     if (settings_.showPointCloudMiddle) {
-      draw_cloud(pointCloudAfterVAO_, pointCloudAfterVBO_, verticesMiddle,
+      draw_cloud(1, verticesMiddle,
                  numPointsMiddle_,
-                 settings_.pointCloudAlphaMiddle * blend.stage_alpha[1]);
+                 settings_.pointCloudAlpha * blend.stage_alpha[1]);
     }
     if (settings_.showPointCloudAfter) {
-      draw_cloud(pointCloudAfterVAO_, pointCloudAfterVBO_, verticesAfter,
+      draw_cloud(2, verticesAfter,
                  numPointsAfter_,
-                 settings_.pointCloudAlphaAfter * blend.stage_alpha[2]);
+                 settings_.pointCloudAlpha * blend.stage_alpha[2]);
     }
 
     glDepthMask(GL_TRUE);
     glBindVertexArray(0);
     return;
+  }
+
+  // Two static LiDAR stages use the same cached GPU buffers as three-stage mode.
+  if (!has_three_stage && numPoints_>0 && numPointsAfter_>0 &&
+      settings_.pointCloudMode!=PointCloudMode::PointMorph) {
+    if (settings_.pointCloudMode==PointCloudMode::Crossfade) {
+      const float t=animation_.progress;
+      const float before=t<.7f?settings_.pointCloudAlpha*(1.f-smoothStep(t/.7f)):0.f;
+      const float after=t>.3f?settings_.pointCloudAlpha*smoothStep((t-.3f)/.7f):0.f;
+      glDepthMask(GL_FALSE);
+      draw_cloud(2,verticesAfter,numPointsAfter_,after);
+      draw_cloud(0,verticesBefore,numPoints_,before);
+      glDepthMask(GL_TRUE);
+    } else if (settings_.pointCloudMode==PointCloudMode::Before) {
+      draw_cloud(0,verticesBefore,numPoints_,settings_.pointCloudAlpha);
+    } else {
+      draw_cloud(2,verticesAfter,numPointsAfter_,settings_.pointCloudAlpha);
+    }
+    glBindVertexArray(0);return;
   }
 
   // Handle PointMorph mode - point movement (LiDAR BA) then color change
@@ -1194,8 +1228,8 @@ void PoseVisualizer::renderPointCloud() {
   glBindVertexArray(0);
 }
 
-void PoseVisualizer::renderCameraFrustum(const CameraPose& pose, float r,
-                                         float g, float b, float alpha) {
+void PoseVisualizer::renderFrustum(const Eigen::Vector3d& center, const Eigen::Matrix3d& worldFromFrustum,
+                                   float r, float g, float b, float alpha) {
   // Camera frustum vertices in camera coordinates
   float size = settings_.cameraSize;
   float aspectRatio = 4.0f / 3.0f;
@@ -1216,12 +1250,9 @@ void PoseVisualizer::renderCameraFrustum(const CameraPose& pose, float r,
   corners[4] = Eigen::Vector3d(-w, h, nearDist);   // Top-left
 
   // Transform to world coordinates
-  Eigen::Matrix3d Rwc = pose.R.transpose();
-  Eigen::Vector3d twc = -Rwc * pose.t;
-
   Eigen::Vector3d worldCorners[5];
   for (int i = 0; i < 5; ++i) {
-    worldCorners[i] = Rwc * corners[i] + twc;
+    worldCorners[i] = worldFromFrustum * corners[i] + center;
   }
 
   // Build line vertices
@@ -1266,7 +1297,7 @@ void PoseVisualizer::renderCameraFrustum(const CameraPose& pose, float r,
   glEnableVertexAttribArray(1);
 
   glUniform1f(glGetUniformLocation(shaderProgram_, "uAlpha"), alpha);
-  glLineWidth(2.0f);
+  glLineWidth(settings_.frustumLineWidth);
   glDrawArrays(GL_LINES, 0, (GLsizei)(lines.size() / 6));
 
   glBindVertexArray(0);
@@ -1304,7 +1335,7 @@ void PoseVisualizer::renderCameraFrustums(float t) {
 
     for (size_t i = 0; i < n; ++i) {
       const CameraPose pose = interpolatePose(from[i], to[i], blend.smooth_t);
-      renderCameraFrustum(pose, r, g, b, alpha);
+      renderFrustum(pose.getCenter(), pose.R.transpose(), r, g, b, alpha);
     }
     return;
   }
@@ -1316,7 +1347,7 @@ void PoseVisualizer::renderCameraFrustums(float t) {
   if (settings_.showCamerasBefore && t < 1.0f) {
     float alpha = settings_.cameraAlphaBefore * (1.0f - t);
     for (const auto& pose : posesBefore_) {
-      renderCameraFrustum(pose, 0.9f, 0.2f, 0.2f, alpha);
+      renderFrustum(pose.getCenter(), pose.R.transpose(), 0.9f, 0.2f, 0.2f, alpha);
     }
   }
 
@@ -1325,7 +1356,7 @@ void PoseVisualizer::renderCameraFrustums(float t) {
     CameraPose interpPose = interpolatePose(posesBefore_[i], posesAfter_[i], t);
     float green = 0.3f + 0.6f * t;
     float red = 0.3f * (1.0f - t);
-    renderCameraFrustum(interpPose, red, green, 0.2f,
+    renderFrustum(interpPose.getCenter(), interpPose.R.transpose(), red, green, 0.2f,
                         settings_.cameraAlphaAfter);
   }
 }
@@ -1469,6 +1500,25 @@ void PoseVisualizer::renderTrajectory(float t) {
   glDrawArrays(GL_LINES, 0, (GLsizei)(lines.size() / 6));
 
   glBindVertexArray(0);
+}
+
+void PoseVisualizer::renderSampledPoses(float t) {
+  const float weight = posesMiddle_.empty() ? t : smoothStep(2.f * t);
+  const bool middleVisible = !posesMiddle_.empty() && settings_.showCamerasMiddle;
+  const bool finalVisible = posesMiddle_.empty() ? (t > 0.f) : (t > .5f);
+  if (!((weight < 1.f && settings_.showCamerasBefore) ||
+        (t > 0.f && t < 1.f && middleVisible) ||
+        (finalVisible && settings_.showCamerasAfter))) return;
+
+  // Include both endpoints of the camera trajectory.
+  if (settings_.showTrajectory && !posesBefore_.empty()) {
+    const size_t last = posesBefore_.size() - 1;
+    for (size_t i = 0; ; i = std::min(i + settings_.cameraStride, last)) {
+      const auto camera = interpolatePose(posesBefore_[i], posesAfter_[i], weight);
+      renderFrustum(camera.getCenter(), camera.R.transpose(), .08f, .74f, .16f, 1.f);
+      if (i == last) break;
+    }
+  }
 }
 
 void PoseVisualizer::renderGrid() {
@@ -1711,9 +1761,9 @@ void PoseVisualizer::renderControlPanel() {
     if (has_three_stage) {
       const StageBlend blend = computeStageBlend(animation_.progress);
       const char* from_name =
-          (blend.from_stage == 0) ? "Init" : (blend.from_stage == 1) ? "PnP" : "Final";
+          stageLabels_[blend.from_stage].c_str();
       const char* to_name =
-          (blend.to_stage == 0) ? "Init" : (blend.to_stage == 1) ? "PnP" : "Final";
+          stageLabels_[blend.to_stage].c_str();
       ImGui::TextColored(ImVec4(0.55f, 0.80f, 1.0f, 1.0f), "%s -> %s  %.0f%%",
                          from_name, to_name, blend.local_t * 100.0f);
     }
@@ -1750,29 +1800,22 @@ void PoseVisualizer::renderControlPanel() {
         bool stage_final =
             settings_.showPointCloudAfter && settings_.showCamerasAfter;
 
-        if (ImGui::Checkbox("Init", &stage_init)) {
+        if (ImGui::Checkbox(stageLabels_[0].c_str(), &stage_init)) {
           settings_.showPointCloudBefore = stage_init;
           settings_.showCamerasBefore = stage_init;
         }
-        ImGui::SameLine();
-        ImGui::SliderFloat("A##init", &settings_.pointCloudAlpha, 0.05f, 1.0f);
-        if (ImGui::Checkbox("PnP", &stage_pnp)) {
+        if (ImGui::Checkbox(stageLabels_[1].c_str(), &stage_pnp)) {
           settings_.showPointCloudMiddle = stage_pnp;
           settings_.showCamerasMiddle = stage_pnp;
         }
-        ImGui::SameLine();
-        ImGui::SliderFloat("A##pnp", &settings_.pointCloudAlphaMiddle, 0.05f,
-                           1.0f);
-        if (ImGui::Checkbox("Final", &stage_final)) {
+        if (ImGui::Checkbox(stageLabels_[2].c_str(), &stage_final)) {
           settings_.showPointCloudAfter = stage_final;
           settings_.showCamerasAfter = stage_final;
         }
-        ImGui::SameLine();
-        ImGui::SliderFloat("A##final", &settings_.pointCloudAlphaAfter, 0.05f,
-                           1.0f);
       }
       if (settings_.pointCloudMode == PointCloudMode::Crossfade) {
         ImGui::TextColored(ImVec4(0.5f, 0.8f, 1.0f, 1.0f),
+                           has_three_stage ? "  Initial -> Visual BA -> Field-guided color" :
                            "  Alpha blend: Before -> After");
       }
       if (settings_.pointCloudMode == PointCloudMode::PointMorph) {
@@ -1796,10 +1839,7 @@ void PoseVisualizer::renderControlPanel() {
       settings_.colorMode = static_cast<ColorMode>(colorMode);
 
       ImGui::SliderFloat("Point Size", &settings_.pointSize, 1.0f, 10.0f);
-      if (!(numPointsMiddle_ > 0 && !pointCloudVerticesMiddle_.empty())) {
-        ImGui::SliderFloat("Point Alpha", &settings_.pointCloudAlpha, 0.1f,
-                           1.0f);
-      }
+      ImGui::SliderFloat("Point Alpha", &settings_.pointCloudAlpha, 0.05f, 1.0f);
       ImGui::SliderInt("Downsample", &settings_.pointCloudDownsample, 1, 50);
 
       // Show info about current cloud
@@ -1820,8 +1860,7 @@ void PoseVisualizer::renderControlPanel() {
                            modeStr, colorStr);
       } else {
         ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f),
-                           "Three-stage blend (%s): init -> pnp -> final",
-                           colorStr);
+                           "Three-stage crossfade (%s)", colorStr);
       }
       if (!has_three_stage_info &&
           (settings_.pointCloudMode == PointCloudMode::Crossfade ||
@@ -1845,10 +1884,11 @@ void PoseVisualizer::renderControlPanel() {
                          "Pose animation follows stage switches above");
     }
     ImGui::SliderFloat("Camera Size", &settings_.cameraSize, 0.1f, 2.0f);
+    ImGui::SliderFloat("Frustum Line Width", &settings_.frustumLineWidth, 1.0f, 10.0f, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
 
     ImGui::Spacing();
-    ImGui::Checkbox("Trajectory", &settings_.showTrajectory);
-    ImGui::SliderFloat("Line Width", &settings_.trajectoryWidth, 1.0f, 5.0f);
+    ImGui::Checkbox("Camera poses (green)", &settings_.showTrajectory);
+    ImGui::SliderInt("Camera stride", &settings_.cameraStride, 1, 100);
 
     ImGui::Spacing();
     ImGui::Checkbox("Grid", &settings_.showGrid);
@@ -1899,14 +1939,14 @@ void PoseVisualizer::renderStatsPanel() {
 
   // Point cloud info
   ImGui::Text("Point Clouds:");
-  ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.6f, 1.0f), "  Before: %zu pts",
-                     numPoints_);
+  ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.6f, 1.0f), "  %s: %zu pts",
+                     stageLabels_[0].c_str(), numPoints_);
   if (numPointsMiddle_ > 0) {
-    ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.45f, 1.0f), "  PnP:    %zu pts",
-                       numPointsMiddle_);
+    ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.45f, 1.0f), "  %s: %zu pts",
+                       stageLabels_[1].c_str(), numPointsMiddle_);
   }
-  ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "  After:  %zu pts",
-                     numPointsAfter_);
+  ImGui::TextColored(ImVec4(0.6f, 1.0f, 0.6f, 1.0f), "  %s: %zu pts",
+                     stageLabels_[2].c_str(), numPointsAfter_);
 
   ImGui::Spacing();
   ImGui::Separator();
@@ -2034,6 +2074,11 @@ void PoseVisualizer::keyCallback(GLFWwindow* window, int key, int scancode,
   PoseVisualizer* viz =
       static_cast<PoseVisualizer*>(glfwGetWindowUserPointer(window));
   if (!viz) return;
+
+  if (viz->numPointsMiddle_ > 0 && key >= GLFW_KEY_1 && key <= GLFW_KEY_3) {
+    viz->setAnimationProgress(0.5f * (key - GLFW_KEY_1));
+    return;
+  }
 
   switch (key) {
     case GLFW_KEY_ESCAPE:

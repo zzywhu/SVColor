@@ -67,7 +67,7 @@ class SH0RayField:
                 torch.as_tensor(rows, device=device),
                 torch.as_tensor(leaves, dtype=torch.long, device=device))
 
-    def quadrature(self, origin, direction, intervals, *, return_distances=False, samples=None):
+    def quadrature(self, origin, direction, intervals, *, return_distances=False, samples=None, leaf_density=None):
         offsets, rows, leaves = intervals
         o, d = origin[rows], direction[rows]
         lower, size = self.minimum[leaves], self.size[leaves]
@@ -82,7 +82,9 @@ class SH0RayField:
         t = start[:, None] + length[:, None] * fractions
         weight = trilinear_weights((o[:, None] + t[..., None] * d[:, None] -
                                     lower[:, None]) / size[:, None])
-        sigma = exp_linear_11((weight * self.density[leaves, None]).sum(-1))
+        if leaf_density is None:
+            leaf_density = self.density[leaves]
+        sigma = exp_linear_11((weight * leaf_density[:, None]).sum(-1))
         tau = (STEP_SZ_SCALE / n) * sigma * length[:, None]
         # Double precision prevents inter-ray cancellation in the segmented prefix sum.
         flat = tau.flatten().double()

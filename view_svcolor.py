@@ -1,4 +1,4 @@
-"""Launch the original EasyColor native viewer on a completed SVColor run."""
+"""Launch the camera and point cloud viewer on a completed SVBA run."""
 from src.easycolor_visualization import main
 
 

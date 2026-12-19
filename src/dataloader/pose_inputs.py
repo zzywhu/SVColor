@@ -1,9 +1,8 @@
 """Native camera frames and timestamped EasyColor camera matrices."""
-import cv2
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation, Slerp
-from src.dataloader.reader_easycolor import associate
+from src.dataloader.reader_easycolor import manifest_image, match_camera_timestamps
 
 
 def split_frame_indices(frame_count, test_every):
@@ -17,6 +16,12 @@ def split_frame_indices(frame_count, test_every):
     if len(train_ids) < 2:
         raise ValueError("At least two training cameras are required")
     return train_ids, test_ids
+
+
+def pose_and_coloring_indices(frame_count, test_every=8):
+    """All frames optimize poses; evaluation RGB is excluded only from coloring."""
+    color, evaluation = split_frame_indices(frame_count, test_every)
+    return np.arange(frame_count), color, evaluation
 
 
 def interpolate_heldout_poses(initial, refined, timestamps, train_ids, test_ids):
@@ -45,12 +50,10 @@ def interpolate_heldout_poses(initial, refined, timestamps, train_ids, test_ids)
 
 def camera_table(path, frames):
     table = np.loadtxt(path, ndmin=2)
-    if table.shape != (len(frames), 14) or not np.isfinite(table).all():
+    if table.shape[1] != 14 or not len(table) or not np.isfinite(table).all():
         raise ValueError(f"Invalid EasyColor matrix trajectory {path}")
     table = table[np.argsort(table[:, 1])]
-    index, _, _ = associate([f["timestamp"] for f in frames], table[:, 1], 2e-6)
-    if len(np.unique(index)) != len(frames):
-        raise ValueError("PnP timestamps must match images one-to-one")
+    _, index = match_camera_timestamps([f["timestamp"] for f in frames], table[:, 1])
     order = table[index]
     poses = np.broadcast_to(np.eye(4), (len(order), 4, 4)).copy()
     rotation = order[:, 2:11].reshape(-1, 3, 3)
@@ -86,16 +89,56 @@ class CameraImages:
         self.images = np.empty(
             (len(manifest["frames"]), self.height, self.width, 3), np.uint8
         )
-        for i, frame in enumerate(manifest["frames"]):
-            bgr = cv2.imread(frame["image"], cv2.IMREAD_COLOR)
-            if bgr is None or bgr.shape[:2] != (self.height, self.width):
-                raise ValueError(
-                    f"Missing or unexpected native image shape: {frame['image']}"
-                )
-            self.images[i] = bgr[..., ::-1]
+        for i in range(len(manifest["frames"])):
+            self.images[i] = manifest_image(manifest, i)[..., ::-1]
         self.device = device
 
     def sample(self, ids, count, rng):
         pixels = rng.integers((0, 0), (self.width, self.height), (len(ids), count, 2))
         rgb = self.images[ids[:, None], pixels[..., 1], pixels[..., 0]]
         return pixels, torch.as_tensor(rgb, device=self.device).float() / 255.0
+
+
+def initial_camera_file(source, calibration_path, requested, run_dir, *, exposure_times=None):
+    """Compose default seeds from timestamps and calibration, ignoring database init poses.
+
+    Explicit pose overrides remain available to unrelated visualization/refinement
+    callers. The formal SVBA and comparison preparation paths always pass None.
+    """
+    from pathlib import Path
+    import yaml
+    from src.dataloader.reader_easycolor import (
+        calibration_parameters, raw_image_dir, read_trajectory, timestamp_files,
+    )
+
+    source = Path(source)
+    if requested is not None:
+        path = Path(requested).resolve()
+        if not path.is_file():raise FileNotFoundError(path)
+        return path
+    calibration = yaml.safe_load(Path(calibration_path).read_text())
+    images = timestamp_files(raw_image_dir(source), {".png", ".jpg", ".jpeg"})
+    times, world_from_imu = read_trajectory(source / "lidar_poses.txt")
+    from src.rig_initialization import ENDPOINT_TOLERANCE_SECONDS, INITIALIZATION_PROTOCOL
+    images = [(t,p) for t,p in images if times[0]-ENDPOINT_TOLERANCE_SECONDS <= t <= times[-1]+ENDPOINT_TOLERANCE_SECONDS]
+    if not images:raise ValueError('No images overlap the supplied LiDAR trajectory')
+    if exposure_times is not None:
+        _, ids = match_camera_timestamps(exposure_times, [t for t,_ in images])
+        images = [images[i] for i in ids]
+    _, _, camera_from_imu = calibration_parameters(calibration)
+    from src.rig_initialization import camera_poses_from_lidar
+    poses = camera_poses_from_lidar(times, world_from_imu, [t for t,_ in images], camera_from_imu)
+    output = Path(run_dir) / "pose_init_from_lidar.txt"
+    output.parent.mkdir(parents=True,exist_ok=True)
+    write_camera_table(output, [dict(timestamp=t, w2c=p) for (t,_),p in zip(images,poses)])
+    import hashlib, json
+    stamps = np.asarray([t for t,_ in images])
+    (output.parent/'pose_initialization.json').write_text(json.dumps(dict(
+        protocol=INITIALIZATION_PROTOCOL, source='LiDAR timestamps and dataset calibration; no database init pose',
+        trajectory_sha256=hashlib.sha256((source/'lidar_poses.txt').read_bytes()).hexdigest(),
+        calibration_sha256=hashlib.sha256(Path(calibration_path).read_bytes()).hexdigest(),
+        interpolation='SO(3) SLERP and linear world-space translation',
+        endpoint_tolerance_seconds=ENDPOINT_TOLERANCE_SECONDS,
+        endpoint_held_indices=np.flatnonzero((stamps<times[0])|(stamps>times[-1])).tolist(),
+        exposure_times=stamps.tolist()),indent=2)+'\n')
+    return output

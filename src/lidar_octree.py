@@ -1,19 +1,8 @@
 """Traverse sparse SVRaster leaves with metric LiDAR rays."""
 
-from dataclasses import dataclass
-
 import numpy as np
 from numba import njit, prange, types
 from numba.typed import Dict
-
-
-@dataclass
-class RayIntervals:
-    offsets: np.ndarray
-    leaves: np.ndarray
-    start: np.ndarray
-    stop: np.ndarray
-    in_band: np.ndarray
 
 
 @njit(cache=True)
@@ -158,22 +147,3 @@ def _trace_batch(nodes, origins, directions, ranges, half_band, root_min, extent
         _trace(nodes, origins[i], directions[i], ranges[i], width, root_min,
                extent, max_level, offsets[i], True, ids, entry, exit, band, near)
     return offsets, ids, entry, exit, band
-
-
-def trace_intervals(rays, paths, levels, encoded_levels, root_min, extent, half_band):
-    """Return CSR ray-leaf intersections, clipped at the first-return band."""
-    paths = np.asarray(paths, dtype=np.int64).reshape(-1)
-    levels = np.asarray(levels, dtype=np.int64).reshape(-1)
-    bands = np.asarray(half_band, dtype=np.float64)
-    if bands.ndim > 1 or (bands.ndim == 1 and len(bands) != len(rays.ranges)):
-        raise ValueError('Expected a scalar return band or one band per ray')
-    if (len(paths) == 0 or len(paths) != len(levels) or
-            not 1 <= levels.min() <= levels.max() <= encoded_levels <= 20 or
-            not np.isfinite(extent) or extent <= 0 or not np.isfinite(bands).all() or np.any(bands <= 0)):
-        raise ValueError('Invalid octree geometry or return band')
-    nodes = _node_table(paths, levels, encoded_levels)
-    return RayIntervals(*_trace_batch(
-        nodes, rays.origins, rays.directions, rays.ranges, float(bands.max()),
-        np.asarray(root_min, dtype=np.float64), float(extent), int(levels.max()),
-        half_bands=bands if bands.ndim else None,
-    ))
